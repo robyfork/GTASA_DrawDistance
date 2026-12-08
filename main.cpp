@@ -17,7 +17,7 @@ ISAUtils* sautils = nullptr;
  * runtime library, build with -DDD_OWN_NEW and these (hidden) allocators. */
 #include <stdlib.h>
 #include <new>
-#define DD_HIDDEN __attribute__((visibility("hidden")))
+#define DD_HIDDEN /* libc++ declares these with default visibility, cannot be hidden */
 DD_HIDDEN void* operator new(size_t n) { return malloc(n ? n : 1); }
 DD_HIDDEN void* operator new[](size_t n) { return malloc(n ? n : 1); }
 DD_HIDDEN void* operator new(size_t n, const std::nothrow_t&) noexcept { return malloc(n ? n : 1); }
