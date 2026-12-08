@@ -1,82 +1,27 @@
+// GTA:SA Draw Distance (AML) - ARM32 + ARM64 port
+// Original: RusJJ (MIT). ARM64 port: symbol based (libGTASA.so arm64 exports the names used below),
+// so no hardcoded libGTASA offsets are needed on 64-bit.
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <mod/config.h>
 
+#include <dlfcn.h>
+#include <link.h>
+#include <string.h>
+
 #include "isautils.h"
 ISAUtils* sautils = nullptr;
 
-#ifdef __aarch64__
-    #define THUMB_ADDRESS(_address)   (_address)
-#else
-    #define THUMB_ADDRESS(_address)   ((_address) | 1)
-#endif
-
-MYMODCFG(net.rusjj.gtasa.drawdistance, GTA:SA Draw Distance, 1.1, RusJJ)
+MYMODCFG(net.rusjj.gtasa.drawdistance, GTA:SA Draw Distance, 1.2, RusJJ)
 NEEDGAME(com.rockstargames.gtasa)
 BEGIN_DEPLIST()
     ADD_DEPENDENCY_VER(net.rusjj.aml, 1.0)
 END_DEPLIST()
 
-
-/* ---- Offsets inside libGTASA.so ----
- * ARM32 values are from the original mod. ARM64 values are 0 = NOT FILLED YET:
- * they must be looked up in the arm64-v8a libGTASA.so (same game version as the APK).
- * A feature whose offset is 0 is skipped (with a log line) instead of crashing the game. */
-#ifdef __aarch64__
-    #define OFF_GetAspectRatio        0x0
-    #define OFF_StreamingMemAvail     0x0
-    #define OFF_gMobileMenu           0x0
-    #define OFF_BlocksOutsideWorldX   0x0
-    #define OFF_BlocksOutsideWorldY   0x0
-    #define OFF_WaterBlockPatch       0x0
-    #define OFF_WaterBlockResume      0x0
-    #define OFF_PLT_RwCameraSetNear   0x0
-    #define OFF_PLT_RwCameraSetFar    0x0
-    #define OFF_PLT_CameraCreate      0x0
-    #define OFF_PLT_CameraProcess     0x0
-    #define OFF_PLT_CStreamingUpdate  0x0
-    #define OFF_PopulationUpdateByte  0x0
-    #define OFF_CarsBehind_From       0x0
-    #define OFF_CarsBehind_To         0x0
-    #define OFF_PedsBehind_From       0x0
-    #define OFF_PedsBehind_To         0x0
-    #define OFF_SpawnFront_From       0x0
-    #define OFF_SpawnFront_To         0x0
-    #define OFF_SpawnFront_Byte       0x0
-    // CCam float offsets scaled in CameraProcess (236/240 on ARM32; pointers grew, so re-check!)
-    #define CAM_RANGE_OFF_A           236
-    #define CAM_RANGE_OFF_B           240
-#else
-    #define OFF_GetAspectRatio        0x18E984
-    #define OFF_StreamingMemAvail     0x685FA0
-    #define OFF_gMobileMenu           0x6E006C
-    #define OFF_BlocksOutsideWorldX   0x6777C4
-    #define OFF_BlocksOutsideWorldY   0xA1C05C
-    #define OFF_WaterBlockPatch       0x59868C
-    #define OFF_WaterBlockResume      0x598694
-    #define OFF_PLT_RwCameraSetNear   0x670C9C
-    #define OFF_PLT_RwCameraSetFar    0x6740CC
-    #define OFF_PLT_CameraCreate      0x675174
-    #define OFF_PLT_CameraProcess     0x6717BC
-    #define OFF_PLT_CStreamingUpdate  0x673898
-    #define OFF_PopulationUpdateByte  0x3F40C0
-    #define OFF_CarsBehind_From       0x2EC660
-    #define OFF_CarsBehind_To         0x2EC6D6
-    #define OFF_PedsBehind_From       0x4CE4EA
-    #define OFF_PedsBehind_To         0x4CE55C
-    #define OFF_SpawnFront_From       0x2E864E
-    #define OFF_SpawnFront_To         0x2E8670
-    #define OFF_SpawnFront_Byte       0x2E866F
-    #define CAM_RANGE_OFF_A           236
-    #define CAM_RANGE_OFF_B           240
-#endif
-#define HAS(_o) ((_o) != 0)
-
 /* Saves */
 uintptr_t pGTASA = 0;
 unsigned int nStreamingMemoryOverride;
 unsigned int nWaterBlocksToRender = 0;
-uintptr_t pointerWaterBlocksToRender = 0;
 float fRealAspectRatio = 0.0f;
 float fAspectRatioScaler = 0.0f;
 float flDontGetCfgValueEveryTick = 0.0f;
@@ -90,25 +35,19 @@ ConfigEntry* pHiWaterDistanceScale;
 /* Lib Pointers */
 void* maincamera; // RwCamera*
 int* streamingMemoryAvailable;
-void* gMobileMenu;
-float* CameraRangeMinX;
-float* CameraRangeMaxX;
-float* CameraRangeMinY;
-float* CameraRangeMaxY;
-
-/* Realloc */
+float* pDrawAspectRatio = nullptr; // CDraw::ms_fAspectRatio (ARM64 only)
 int16_t* pBlocksToBeRenderedOutsideWorldX;
 int16_t* pBlocksToBeRenderedOutsideWorldY;
 
-/* Functions Pointers */
-typedef float (*RetFloatFn)();
+/* CCamera::LODDistMultiplier / GenerationDistMultiplier (offsets from the libGTASA debug info) */
+#define CAM_LODDIST_OFF  BYBIT(236, 244)
+#define CAM_GENDIST_OFF  BYBIT(240, 248)
 
+/* ---------------------------------------------------------------- hooks */
 DECL_HOOK(void*, RwCameraSetNearClipPlane, void* self, float a1)
 {
     if(self == maincamera && pNearClipOverride->GetFloat() > 0.0f)
-    {
         return RwCameraSetNearClipPlane(self, pNearClipOverride->GetFloat());
-    }
     return RwCameraSetNearClipPlane(self, a1);
 }
 DECL_HOOK(void*, RwCameraSetFarClipPlane, void* self, float a1)
@@ -124,13 +63,26 @@ DECL_HOOK(void*, CameraCreate, void* a1, void* a2, int a3)
     return maincamera;
 }
 
+static void UpdateRealAspectRatio()
+{
+    if(fRealAspectRatio > 0.0f || pDrawAspectRatio == nullptr) return;
+    float ar = *pDrawAspectRatio;
+    if(ar > 0.01f)
+    {
+        if(ar < 1.0f) ar = 1.0f / ar;
+        fRealAspectRatio = ar;
+    }
+}
+
 DECL_HOOK(void*, CameraProcess, uintptr_t self)
 {
-    fAspectRatioScaler = fRealAspectRatio * 0.75 * pStreamingDistanceScale->GetFloat(); // AspectRatio / 4:3
-    
+    UpdateRealAspectRatio();
+    float ar = (fRealAspectRatio > 0.0f) ? fRealAspectRatio : (4.0f / 3.0f);
+    fAspectRatioScaler = ar * 0.75f * pStreamingDistanceScale->GetFloat(); // AspectRatio / 4:3
+
     void* ret = CameraProcess(self);
-    *(float*)(self + CAM_RANGE_OFF_A) *= fAspectRatioScaler;
-    *(float*)(self + CAM_RANGE_OFF_B) *= fAspectRatioScaler;
+    *(float*)(self + CAM_LODDIST_OFF) *= fAspectRatioScaler;
+    *(float*)(self + CAM_GENDIST_OFF) *= fAspectRatioScaler;
     return ret;
 }
 
@@ -141,7 +93,7 @@ DECL_HOOK(void*, CStreamingUpdate, void* self)
     return CStreamingUpdate(self);
 }
 
-// SAUtils
+/* ------------------------------------------------------------- SAUtils */
 #define DEFAULT_DRAWDISTANCE 800.0f
 char szRetDrawDistanceSlider[12];
 void RealDrawDistanceChanged(int oldVal, int newVal)
@@ -176,20 +128,11 @@ const char* HiWaterDistanceDraw(int nNewValue)
     return szRetDrawDistanceSlider;
 }
 
-#ifdef __aarch64__
-// TODO(arm64): the water-block patch is hand-written Thumb asm on ARM32. On ARM64 it has to be
-// rewritten against the real arm64 instructions at OFF_WaterBlockPatch (needs the arm64 libGTASA.so).
-// Until then the "WaterBlocksToRender" feature is disabled on ARM64.
-// Absolute jump: LDR X17, #8 ; BR X17 ; .quad newAddress   (16 bytes)
-void CodeRedirect(uintptr_t address, uintptr_t newAddress)
-{
-    char code[16];
-    *(uint32_t*)(code + 0) = 0x58000051; // LDR X17, #8
-    *(uint32_t*)(code + 4) = 0xD61F0220; // BR  X17
-    *(uint64_t*)(code + 8) = (uint64_t)newAddress;
-    aml->Write(address, (uintptr_t)code, sizeof(code));
-}
-#else
+#ifdef AML32
+/* ============================================================ ARM32 ===== */
+#define THUMB_ADDRESS(_address)   ((_address) | 1)
+uintptr_t pointerWaterBlocksToRender = 0;
+
 TARGET_THUMB ASM_NAKED void HitWaterBlock_JMP()
 {
     __asm(
@@ -200,13 +143,13 @@ TARGET_THUMB ASM_NAKED void HitWaterBlock_JMP()
         "LDR R1, =(nWaterBlocksToRender - 100001f - 2*(100002f-100001f))\n" // Copy contents of variable to R0
         "100001:\nADD R1, PC\n100002:\n"
         "LDR R1, [R1]\n"
-        
+
         "CMP R0, R1\n" // Compare R0=nWaterBlocksToRender with R1=m_NumBlocksOutsideWorldToBeRendered
         "POP {R1}\n" // Bring back R1
 
-		"IT GT\n"
-		"POPGT {R4,R5,R7,PC}\n"
-		"LDR R1, =(0x6777C4 - 0x59869C)\n"
+        "IT GT\n"
+        "POPGT {R4,R5,R7,PC}\n"
+        "LDR R1, =(0x6777C4 - 0x59869C)\n"
 
         "PUSH {R0,R1}\n"
         "LDR R0, =(pointerWaterBlocksToRender - 100001f - 2*(100002f-100001f))\n" // Copy contents of variable to R0
@@ -215,7 +158,7 @@ TARGET_THUMB ASM_NAKED void HitWaterBlock_JMP()
         "STR R0, [SP, #4]\n"
         "POP {R0,PC}\n"
     );
-} 
+}
 
 void CodeRedirect(uintptr_t address, uintptr_t newAddress, bool isThumb)
 {
@@ -241,25 +184,173 @@ void CodeRedirect(uintptr_t address, uintptr_t newAddress, bool isThumb)
         return;
     }
 
-	char code[8];
-	*(uint32_t*)(code + 0) = 0xE51FF004;
-	*(const void**)(code + 4) = (const void*)newAddress;
+    char code[8];
+    *(uint32_t*)(code + 0) = 0xE51FF004;
+    *(const void**)(code + 4) = (const void*)newAddress;
     aml->Write(address, (uintptr_t)code, sizeof(code));
 }
 
-#endif
+typedef float (*RetFloatFn)();
 
-DECL_HOOK(void, emu_SetWater, bool set)
+static void SetupGame()
 {
-    emu_SetWater(set);
-    if(set)
+    fRealAspectRatio = ((RetFloatFn)(pGTASA + 0x18E984))();
+    if(fRealAspectRatio < 1.0f) fRealAspectRatio = 1.0f / fRealAspectRatio;
+    streamingMemoryAvailable = (int*)(pGTASA + 0x685FA0);
+
+    if(nWaterBlocksToRender > 1)
     {
-        //*CameraRangeMinX *= flDontGetCfgValueEveryTick;
-        *CameraRangeMaxX *= flDontGetCfgValueEveryTick;
-        //*CameraRangeMinY *= flDontGetCfgValueEveryTick;
-        *CameraRangeMaxY *= flDontGetCfgValueEveryTick;
+        if(nWaterBlocksToRender > 70) // Default value is 0-69 (70) so don`t override if not necessary
+        {
+            pBlocksToBeRenderedOutsideWorldX = new int16_t[nWaterBlocksToRender];
+            aml->Write(pGTASA + 0x6777C4, (uintptr_t)&pBlocksToBeRenderedOutsideWorldX, sizeof(void*));
+
+            pBlocksToBeRenderedOutsideWorldY = new int16_t[nWaterBlocksToRender];
+            aml->Write(pGTASA + 0xA1C05C, (uintptr_t)&pBlocksToBeRenderedOutsideWorldY, sizeof(void*));
+        }
+        --nWaterBlocksToRender;
+        pointerWaterBlocksToRender = (pGTASA + 0x598694) | 1;
+        CodeRedirect(pGTASA + 0x59868C, (uintptr_t)&HitWaterBlock_JMP, true); // From FLA
+    }
+
+    HOOKPLT(RwCameraSetNearClipPlane, pGTASA + 0x670C9C);
+    HOOKPLT(RwCameraSetFarClipPlane, pGTASA + 0x6740CC);
+    HOOKPLT(CameraCreate, pGTASA + 0x675174);
+    HOOKPLT(CameraProcess, pGTASA + 0x6717BC);
+    HOOKPLT(CStreamingUpdate, pGTASA + 0x673898);
+
+    if(cfg->Bind("MoreOftenPopulationUpdate", "1")->GetBool())
+    {
+        aml->Unprot(pGTASA + 0x3F40C0, sizeof(char));
+        *(char*)(pGTASA + 0x3F40C0) = 2;
+    }
+
+    // Do not delete vehicles behind the player camera
+    bool bRemoveCarsBehind = cfg->Bind("DontRemoveVehicleBehindCamera", "1")->GetBool();
+    if(bRemoveCarsBehind) aml->PlaceJMP(pGTASA + 0x2EC660, pGTASA + 0x2EC6D6);
+
+    // Do not delete peds behind the player camera
+    if(cfg->Bind("DontRemovePedBehindCamera", "1")->GetBool())
+        aml->PlaceJMP(pGTASA + 0x4CE4EA, pGTASA + 0x4CE55C);
+
+    if(cfg->Bind("SpawnVehiclesInFrontOfPlayer", "1")->GetBool())
+    {
+        if(!bRemoveCarsBehind) aml->PlaceJMP(pGTASA + 0x2E864E, pGTASA + 0x2E8670);
+    }
+    else
+    {
+        if(bRemoveCarsBehind)
+        {
+            aml->Unprot(pGTASA + 0x2E866F, sizeof(char));
+            *(char*)(pGTASA + 0x2E866F) = 0xDB;
+        }
     }
 }
+
+#else
+/* ============================================================ ARM64 ===== */
+static void* hGTASA = nullptr;
+static void* Sym(const char* name)
+{
+    void* p = dlsym(hGTASA, name);
+    if(!p) logger->Error("Symbol not found in libGTASA.so: %s", name);
+    return p;
+}
+static bool Hook64(void* fn, void* hook, void** orig, const char* name)
+{
+    if(!fn) return false;
+    if(!aml->Hook(fn, hook, orig)) { logger->Error("Hook failed: %s", name); return false; }
+    return true;
+}
+#define HOOK64(_name, _sym) Hook64(Sym(_sym), (void*)&HookOf_##_name, (void**)&_name, _sym)
+
+/* Find 8-byte slots (GOT entries) inside libGTASA's writable segments holding exactly 'value' */
+struct SlotScan { void* value; uintptr_t found[8]; int count; int overflow; };
+static int ScanCb(struct dl_phdr_info* info, size_t, void* data)
+{
+    SlotScan* s = (SlotScan*)data;
+    if(!info->dlpi_name || !strstr(info->dlpi_name, "libGTASA.so")) return 0;
+    for(int i = 0; i < info->dlpi_phnum; ++i)
+    {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if(ph.p_type != PT_LOAD || !(ph.p_flags & PF_W)) continue;
+        uintptr_t b = info->dlpi_addr + ph.p_vaddr;
+        for(uintptr_t a = b; a + 8 <= b + ph.p_memsz; a += 8)
+        {
+            if(*(void**)a == s->value)
+            {
+                if(s->count < 8) s->found[s->count++] = a; else s->overflow = 1;
+            }
+        }
+    }
+    return 1;
+}
+
+/* CWaterLevel::BlockHit(int,int) contains "cmp wN, #69" (0x45): "store block while count <= 69".
+ * We enlarge the arrays (by redirecting their GOT slots) and raise that limit. */
+static void SetupWater()
+{
+    unsigned int limit = nWaterBlocksToRender;
+    if(limit <= 70) return; // vanilla
+    if(limit > 4096) limit = 4096;
+
+    uint32_t* fn = (uint32_t*)Sym("_ZN11CWaterLevel8BlockHitEii");
+    void* symX = Sym("_ZN11CWaterLevel33m_BlocksToBeRenderedOutsideWorldXE");
+    void* symY = Sym("_ZN11CWaterLevel33m_BlocksToBeRenderedOutsideWorldYE");
+    if(!fn || !symX || !symY) { logger->Error("Water: symbols missing, skipped"); return; }
+
+    uint32_t* cmpInsn = nullptr;
+    for(int i = 0; i < 64; ++i)
+    {
+        uint32_t w = fn[i];
+        // SUBS WZR, Wn, #imm12 (CMP Wn, #imm)  &&  imm12 == 0x45
+        if((w & 0xFFC0001F) == 0x7100001F && ((w >> 10) & 0xFFF) == 0x45) { cmpInsn = &fn[i]; break; }
+    }
+    SlotScan sx = { symX, {0}, 0, 0 }, sy = { symY, {0}, 0, 0 };
+    dl_iterate_phdr(ScanCb, &sx);
+    dl_iterate_phdr(ScanCb, &sy);
+    if(!cmpInsn || sx.count < 1 || sy.count < 1 || sx.overflow || sy.overflow || sx.count > 4 || sy.count > 4)
+    {
+        logger->Error("Water: patch points not found (cmp=%p, X slots=%d, Y slots=%d), skipped", cmpInsn, sx.count, sy.count);
+        return;
+    }
+
+    pBlocksToBeRenderedOutsideWorldX = new int16_t[limit]();
+    pBlocksToBeRenderedOutsideWorldY = new int16_t[limit]();
+    for(int i = 0; i < sx.count; ++i) { void* p = pBlocksToBeRenderedOutsideWorldX; aml->Write(sx.found[i], (uintptr_t)&p, sizeof(void*)); }
+    for(int i = 0; i < sy.count; ++i) { void* p = pBlocksToBeRenderedOutsideWorldY; aml->Write(sy.found[i], (uintptr_t)&p, sizeof(void*)); }
+
+    uint32_t patched = (*cmpInsn & ~(0xFFFu << 10)) | (((limit - 1) & 0xFFFu) << 10);
+    aml->Write((uintptr_t)cmpInsn, (uintptr_t)&patched, sizeof(patched));
+    logger->Info("Water blocks limit: %u (X slots %d, Y slots %d)", limit, sx.count, sy.count);
+}
+
+static void SetupGame()
+{
+    hGTASA = dlopen("libGTASA.so", RTLD_NOW);
+    if(!hGTASA) { logger->Error("dlopen(libGTASA.so) failed"); return; }
+
+    streamingMemoryAvailable = (int*)Sym("_ZN10CStreaming18ms_memoryAvailableE");
+    pDrawAspectRatio = (float*)Sym("_ZN5CDraw15ms_fAspectRatioE");
+
+    HOOK64(RwCameraSetNearClipPlane, "_Z24RwCameraSetNearClipPlaneP8RwCameraf");
+    HOOK64(RwCameraSetFarClipPlane,  "_Z23RwCameraSetFarClipPlaneP8RwCameraf");
+    HOOK64(CameraCreate,             "_Z12CameraCreateiii");
+    HOOK64(CameraProcess,            "_ZN7CCamera7ProcessEv");
+    if(streamingMemoryAvailable) HOOK64(CStreamingUpdate, "_ZN10CStreaming6UpdateEv");
+
+    if(nWaterBlocksToRender > 1) SetupWater();
+
+    // Not ported to ARM64 yet (they are instruction patches inside libGTASA, ARM32 addresses only)
+    if(cfg->Bind("MoreOftenPopulationUpdate", "0")->GetBool() ||
+       cfg->Bind("DontRemoveVehicleBehindCamera", "0")->GetBool() ||
+       cfg->Bind("DontRemovePedBehindCamera", "0")->GetBool() ||
+       cfg->Bind("SpawnVehiclesInFrontOfPlayer", "0")->GetBool())
+    {
+        logger->Info("MoreOftenPopulationUpdate / DontRemove*BehindCamera / SpawnVehiclesInFrontOfPlayer are not available on ARM64 yet");
+    }
+}
+#endif
 
 extern "C" void OnModLoad()
 {
@@ -272,99 +363,12 @@ extern "C" void OnModLoad()
     nWaterBlocksToRender = (unsigned int)cfg->Bind("WaterBlocksToRender", "384")->GetInt();
     pStreamingDistanceScale = cfg->Bind("StreamingDistanceScale", "1.0");
 
-    if(HAS(OFF_GetAspectRatio)) fRealAspectRatio = ((RetFloatFn)(pGTASA + OFF_GetAspectRatio))();
-    else { logger->Error("arm64 offsets not filled in, aborting"); return; }
-    if(fRealAspectRatio < 1.0f) fRealAspectRatio = 1.0f / fRealAspectRatio;
-    streamingMemoryAvailable = (int*)(pGTASA + OFF_StreamingMemAvail);
-
-    gMobileMenu = (void*)(pGTASA + OFF_gMobileMenu);
-
-#ifdef __aarch64__
-    if(false) // water-block patch not ported to ARM64 yet (see TODO above)
-#else
-    if(nWaterBlocksToRender > 1)
-#endif
-    {
-        if(nWaterBlocksToRender > 70) // Default value is 0-69 (70) so don`t override if not necessary
-        {
-            pBlocksToBeRenderedOutsideWorldX = new int16_t[nWaterBlocksToRender];
-            aml->Write(pGTASA + OFF_BlocksOutsideWorldX, (uintptr_t)&pBlocksToBeRenderedOutsideWorldX, sizeof(void*));
-
-            pBlocksToBeRenderedOutsideWorldY = new int16_t[nWaterBlocksToRender];
-            aml->Write(pGTASA + OFF_BlocksOutsideWorldY, (uintptr_t)&pBlocksToBeRenderedOutsideWorldY, sizeof(void*));
-        }
-        --nWaterBlocksToRender;
-        #ifndef __aarch64__
-        pointerWaterBlocksToRender = (pGTASA + OFF_WaterBlockResume) | 1;
-        CodeRedirect(pGTASA + OFF_WaterBlockPatch, (uintptr_t)&HitWaterBlock_JMP, true);
-#endif
-        // From FLA
-    }
-
-    if(HAS(OFF_PLT_RwCameraSetNear)) HOOKPLT(RwCameraSetNearClipPlane, pGTASA + OFF_PLT_RwCameraSetNear);
-    if(HAS(OFF_PLT_RwCameraSetFar)) HOOKPLT(RwCameraSetFarClipPlane, pGTASA + OFF_PLT_RwCameraSetFar);
-
-    if(HAS(OFF_PLT_CameraCreate)) HOOKPLT(CameraCreate, pGTASA + OFF_PLT_CameraCreate);
-    if(HAS(OFF_PLT_CameraProcess)) HOOKPLT(CameraProcess, pGTASA + OFF_PLT_CameraProcess);
-
-    if(HAS(OFF_PLT_CStreamingUpdate)) HOOKPLT(CStreamingUpdate, pGTASA + OFF_PLT_CStreamingUpdate);
-
-    if(cfg->Bind("MoreOftenPopulationUpdate", "1")->GetBool())
-    {
-        if(HAS(OFF_PopulationUpdateByte)) {
-        aml->Unprot(pGTASA + OFF_PopulationUpdateByte, sizeof(char));
-        *(char*)(pGTASA + OFF_PopulationUpdateByte) = 2; }
-    }
-    
-    // Do not delete vehicles behind the player camera
-    bool bRemoveCarsBehind = cfg->Bind("DontRemoveVehicleBehindCamera", "1")->GetBool();
-    if(bRemoveCarsBehind)
-    {
-        if(HAS(OFF_CarsBehind_From)) aml->PlaceJMP(pGTASA + OFF_CarsBehind_From, pGTASA + OFF_CarsBehind_To);
-    }
-    
-    // Do not delete peds behind the player camera
-    if(cfg->Bind("DontRemovePedBehindCamera", "1")->GetBool())
-    {
-        if(HAS(OFF_PedsBehind_From)) aml->PlaceJMP(pGTASA + OFF_PedsBehind_From, pGTASA + OFF_PedsBehind_To);
-    }
-
-    if(cfg->Bind("SpawnVehiclesInFrontOfPlayer", "1")->GetBool())
-    {
-        if(bRemoveCarsBehind) // They are already spawning!
-        {
-            //aml->Unprot(pGTASA + 0x2E866F, sizeof(char));
-            //*(char*)(pGTASA + 0x2E866F) = 0xDB;
-        }
-        else
-        {
-            if(HAS(OFF_SpawnFront_From)) aml->PlaceJMP(pGTASA + OFF_SpawnFront_From, pGTASA + OFF_SpawnFront_To);
-        }
-    }
-    else
-    {
-        if(bRemoveCarsBehind) // Huh?
-        {
-            if(HAS(OFF_SpawnFront_Byte)) {
-            aml->Unprot(pGTASA + OFF_SpawnFront_Byte, sizeof(char));
-            *(char*)(pGTASA + OFF_SpawnFront_Byte) = 0xDB; }
-        }
-    }
-
-    /* Unstable + Useless */
-    //pHiWaterDistanceScale = cfg->Bind("HighWaterDistanceScale", 1.0f);
-    //flDontGetCfgValueEveryTick = pHiWaterDistanceScale->GetFloat();
-    //CameraRangeMinX = (float*)(pGTASA + 0xA1DC8C);
-    //CameraRangeMaxX = (float*)(pGTASA + 0xA1DC90);
-    //CameraRangeMinY = (float*)(pGTASA + 0xA1DC94);
-    //CameraRangeMaxY = (float*)(pGTASA + 0xA1DC98);
-    //HOOKPLT(emu_SetWater, pGTASA + 0x673530);
+    SetupGame();
 
     sautils = (ISAUtils*)GetInterface("SAUtils");
     if(sautils != nullptr)
     {
         sautils->AddSliderItem(Display, "Real Draw Distance", pDrawDistanceOverride->GetInt(), 200, 4000, RealDrawDistanceChanged, RealDrawDistanceDraw);
         sautils->AddSliderItem(Display, "Streaming Distance Scale", 100 * pStreamingDistanceScale->GetFloat(), 100 * 0.25f, 100 * 5.0f, StreamingDistanceChanged, StreamingDistanceDraw);
-        //sautils->AddSliderItem(Display, "Detailed Water Draw Distance", 100 * pHiWaterDistanceScale->GetFloat(), 0, 100 * 5.0f, HiWaterDistanceChanged, HiWaterDistanceDraw);
     }
 }
