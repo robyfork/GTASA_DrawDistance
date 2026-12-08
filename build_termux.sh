@@ -1,27 +1,24 @@
 #!/data/data/com.termux/files/usr/bin/sh
 # Build libdrawdistance64.so directly on the phone (Termux), no NDK needed.
-#   pkg update && pkg install clang ndk-sysroot binutils libc++
+#   pkg update && pkg install clang ndk-sysroot binutils
 #   sh build_termux.sh
+# The game uses the system libstdc++.so (NOT libc++_shared.so), so this build links NO libc++
+# and uses its own malloc based operator new/delete (-DDD_OWN_NEW).
 set -e
 OUT=libdrawdistance64.so
-L="${PREFIX:-/data/data/com.termux/files/usr}/lib"
+SRC="main.cpp mod/logger.cpp mod/config.cpp mod/flogger.cpp"
+FLAGS="-shared -fPIC -O2 -DNDEBUG -DDD_OWN_NEW -std=c++17 -fno-exceptions -fno-rtti -I. -nostdlib++"
 
-# Prefer a fully static C++ runtime so the game does not need libc++_shared.so
-if [ -f "$L/libc++_static.a" ]; then
-    STL="-nostdlib++ $L/libc++_static.a"
-    [ -f "$L/libc++abi.a" ] && STL="$STL $L/libc++abi.a"
-    echo "[i] linking static libc++ ($L/libc++_static.a)"
-elif [ -f "$L/libc++_shared.so" ]; then
-    STL="-nostdlib++ -L$L -lc++_shared"
-    echo "[!] static libc++ not found, using libc++_shared.so (copy it next to the mod or into the game libs)"
+if clang++ $FLAGS $SRC -o "$OUT" -llog -ldl -lstdc++ 2>/dev/null; then
+    echo "[i] linked with -lstdc++ (system)"
+elif clang++ $FLAGS $SRC -o "$OUT" -llog -ldl; then
+    echo "[i] linked without any C++ runtime"
 else
-    echo "[x] no libc++ found in $L. Run: pkg install libc++   then check: ls $L | grep 'c++'"
-    exit 1
+    echo "[x] build failed"; exit 1
 fi
 
-clang++ -shared -fPIC -O2 -DNDEBUG -std=c++17 -I. \
-    main.cpp mod/logger.cpp mod/config.cpp mod/flogger.cpp \
-    -o "$OUT" $STL -llog -ldl
-echo "--- NEEDED libraries:"
+echo "--- NEEDED libraries (must NOT list libc++_shared.so):"
 readelf -d "$OUT" | grep NEEDED || true
+echo "--- undefined C++ runtime symbols (should be empty or only __cxa_*/__gxx_* from libstdc++):"
+readelf --dyn-syms -W "$OUT" | grep ' UND ' | grep -E '_Z|__cxa|__gxx|__cxx' || echo "(none)"
 echo "Built $OUT -> copy it to /sdcard/Android/data/com.rockstargames.gtasa/mods/"

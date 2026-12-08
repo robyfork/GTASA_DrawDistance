@@ -12,6 +12,22 @@
 #include "isautils.h"
 ISAUtils* sautils = nullptr;
 
+#ifdef DD_OWN_NEW
+/* The game process uses the system libstdc++.so, NOT libc++_shared.so. To avoid depending on any C++
+ * runtime library, build with -DDD_OWN_NEW and these (hidden) allocators. */
+#include <stdlib.h>
+#include <new>
+#define DD_HIDDEN __attribute__((visibility("hidden")))
+DD_HIDDEN void* operator new(size_t n) { return malloc(n ? n : 1); }
+DD_HIDDEN void* operator new[](size_t n) { return malloc(n ? n : 1); }
+DD_HIDDEN void* operator new(size_t n, const std::nothrow_t&) noexcept { return malloc(n ? n : 1); }
+DD_HIDDEN void* operator new[](size_t n, const std::nothrow_t&) noexcept { return malloc(n ? n : 1); }
+DD_HIDDEN void operator delete(void* p) noexcept { free(p); }
+DD_HIDDEN void operator delete[](void* p) noexcept { free(p); }
+DD_HIDDEN void operator delete(void* p, size_t) noexcept { free(p); }
+DD_HIDDEN void operator delete[](void* p, size_t) noexcept { free(p); }
+#endif
+
 MYMODCFG(net.rusjj.gtasa.drawdistance, GTA:SA Draw Distance, 1.2, RusJJ)
 NEEDGAME(com.rockstargames.gtasa)
 BEGIN_DEPLIST()
@@ -355,6 +371,7 @@ static void SetupGame()
 extern "C" void OnModLoad()
 {
     logger->SetTag("GTASA Draw Distance");
+    logger->Info("Draw Distance mod loading (%s)", BYBIT("arm32", "arm64"));
     pGTASA = aml->GetLib("libGTASA.so");
 
     pNearClipOverride = cfg->Bind("NearClip", "0.1");
